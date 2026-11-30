@@ -21,6 +21,8 @@ public class SchedulerService : DiscordBotService {
     const string HACHIMI_MICHI_MAMBO_CRON_EXPRESSION = "0 10 * * *";
     const string BURNICE_HEAT_WAVE_CRON_EXPRESSION = "0 9 * * *";
     const string SEPTEMBER_CRON_EXPRESSION = "0 14 * 9 *";
+    const string ADVENT_CRON_EXPRESSION = "0 18 1-24 12 *";
+    const string ADVENT_RESOURCES_DIRECTORY = "./resources/advent";
     const string VIGILANCE_API_URL = "https://data.smartidf.services/api/explore/v2.1/catalog/datasets/weatherref-france-vigilance-meteo-departement/records";
     const string VIGILANCE_QUERY = "phenomenon='canicule' and color_id >= 3 and domain_id in ('69','75')";
 
@@ -35,6 +37,7 @@ public class SchedulerService : DiscordBotService {
         var hachimiMichiMamboCronExpression = CronExpression.Parse(HACHIMI_MICHI_MAMBO_CRON_EXPRESSION);
         var burniceHeatWaveCronExpression = CronExpression.Parse(BURNICE_HEAT_WAVE_CRON_EXPRESSION);
         var septemberCronExpression = CronExpression.Parse(SEPTEMBER_CRON_EXPRESSION);
+        var adventCronExpression = CronExpression.Parse(ADVENT_CRON_EXPRESSION);
 
         while (!stoppingToken.IsCancellationRequested) {
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -44,13 +47,15 @@ public class SchedulerService : DiscordBotService {
             DateTimeOffset? nextHachimiMichiMamboOccurrence = hachimiMichiMamboCronExpression.GetNextOccurrence(now, frenchTimeZone);
             DateTimeOffset? nextBurniceHeatWaveOccurrence = burniceHeatWaveCronExpression.GetNextOccurrence(now, frenchTimeZone);
             DateTimeOffset? nextSeptemberOccurrence = septemberCronExpression.GetNextOccurrence(now, frenchTimeZone);
+            DateTimeOffset? nextAdventOccurrence = adventCronExpression.GetNextOccurrence(now, frenchTimeZone);
 
             DateTimeOffset? nextOccurrence = GetNextOccurrence(
                 nextMemeTime,
                 nextDailyWeekOccurrence,
                 nextHachimiMichiMamboOccurrence,
                 nextBurniceHeatWaveOccurrence,
-                nextSeptemberOccurrence);
+                nextSeptemberOccurrence,
+                nextAdventOccurrence);
 
             if (nextOccurrence.HasValue) {
                 TimeSpan delay = nextOccurrence.Value - now;
@@ -76,6 +81,10 @@ public class SchedulerService : DiscordBotService {
                     if (nextOccurrence == nextSeptemberOccurrence) {
                         await SendMeme(stoppingToken, Meme.September());
                         Logger.LogInformation("SendSeptember fired!");
+                    }
+
+                    if (nextOccurrence == nextAdventOccurrence) {
+                        await SendAdventMeme(nextOccurrence.Value, stoppingToken);
                     }
                 } catch (Exception ex) {
                     Logger.LogError(ex, "Failure while running scheduled task");
@@ -206,6 +215,26 @@ public class SchedulerService : DiscordBotService {
         }
     }
 
+    async Task SendAdventMeme(DateTimeOffset scheduledTime, CancellationToken stoppingToken) {
+        int day = TimeZoneInfo.ConvertTime(scheduledTime, frenchTimeZone).Day;
+        string[] files = Directory.Exists(ADVENT_RESOURCES_DIRECTORY)
+            ? Directory.GetFiles(ADVENT_RESOURCES_DIRECTORY, $"{day:D2}.*")
+            : [];
+
+        if (files.Length == 0) {
+            Logger.LogError("No advent meme found for day {Day} in {Directory}", day, ADVENT_RESOURCES_DIRECTORY);
+            return;
+        }
+
+        Array.Sort(files, StringComparer.Ordinal);
+        if (files.Length > 1) {
+            Logger.LogWarning("Several advent memes found for day {Day}, sending {File}", day, files[0]);
+        }
+
+        await SendMeme(stoppingToken, Meme.Advent(Path.GetFileName(files[0]), day));
+        Logger.LogInformation("SendAdvent fired for day {Day}!", day);
+    }
+
     async Task SendMeme(CancellationToken stoppingToken, Meme meme) {
         string filePath = Path.Combine("./resources", meme.ImageUrl);
 
@@ -215,6 +244,10 @@ public class SchedulerService : DiscordBotService {
         }
 
         var message = new LocalMessage();
+        if (meme.Content != null) {
+            message.WithContent(meme.Content);
+        }
+
         await using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read)) {
             message.WithAttachments(LocalAttachment.File(fs));
             await Bot.SendMessageAsync(CHANNEL_ID, message, cancellationToken: stoppingToken);
