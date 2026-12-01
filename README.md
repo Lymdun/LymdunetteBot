@@ -18,7 +18,7 @@ The FrenchBreaches RSS monitor checks `https://frenchbreaches.com/feed.xml` ever
 
 When the r/a/dio DJ sets up or changes the thread (link or image), the bot posts it in the DJ announcements channel `1368365834166075512`, based on the `thread` event of `https://r-a-d.io/v1/sse`. The thread that is already up when the bot connects to the stream is not announced, nor is a thread being removed.
 
-From December 1 to December 24, the advent calendar posts one Christmas meme per day at 18:00 Europe/Paris in the meme channel `1368277691765227675`, with a countdown to Christmas as the message text. The meme for day N is the file `resources/advent/NN.*` (two-digit day, any extension, under Discord's 10 MB upload limit). A day whose file is missing is skipped and logged as an error; a file must be deployed before 18:00 on its day to be posted.
+From December 1 to December 25, the advent calendar posts one Christmas meme per day at 18:00 Europe/Paris in the meme channel `1368277691765227675`, with a countdown to Christmas as the message text. The meme for day N is the file `resources/advent/NN.*` (two-digit day, any extension, under Discord's 10 MB upload limit). A day whose file is missing is skipped and logged as an error; a file must be deployed before 18:00 on its day to be posted.
 
 ## Automatic deployment
 

@@ -21,7 +21,7 @@ public class SchedulerService : DiscordBotService {
     const string HACHIMI_MICHI_MAMBO_CRON_EXPRESSION = "0 10 * * *";
     const string BURNICE_HEAT_WAVE_CRON_EXPRESSION = "0 9 * * *";
     const string SEPTEMBER_CRON_EXPRESSION = "0 14 * 9 *";
-    const string ADVENT_CRON_EXPRESSION = "0 18 1-24 12 *";
+    const string ADVENT_CRON_EXPRESSION = "0 18 1-25 12 *";
     const string ADVENT_RESOURCES_DIRECTORY = "./resources/advent";
     const string VIGILANCE_API_URL = "https://data.smartidf.services/api/explore/v2.1/catalog/datasets/weatherref-france-vigilance-meteo-departement/records";
     const string VIGILANCE_QUERY = "phenomenon='canicule' and color_id >= 3 and domain_id in ('69','75')";

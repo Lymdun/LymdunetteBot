@@ -36,8 +36,10 @@ public struct Meme {
     static string AdventCountdown(int day) {
         int daysUntilChristmas = 25 - day;
 
-        return daysUntilChristmas == 1
-            ? "🎄 J-1 : joyeux réveillon !"
-            : $"🎄 J-{daysUntilChristmas} avant Noël !";
+        return daysUntilChristmas switch {
+            <= 0 => "🎄 Joyeux Noël !",
+            1 => "🎄 J-1 : joyeux réveillon !",
+            _ => $"🎄 J-{daysUntilChristmas} avant Noël !"
+        };
     }
 }
