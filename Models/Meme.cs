@@ -2,9 +2,11 @@
 
 public struct Meme {
     public string ImageUrl;
+    public string? Content;
 
-    Meme(string imageUrl) {
+    Meme(string imageUrl, string? content = null) {
         this.ImageUrl = imageUrl;
+        this.Content = content;
     }
 
     public static Meme MondayMeme() {
@@ -25,5 +27,19 @@ public struct Meme {
 
     public static Meme September() {
         return new Meme("september.webm");
+    }
+
+    public static Meme Advent(string fileName, int day) {
+        return new Meme(Path.Combine("advent", fileName), AdventCountdown(day));
+    }
+
+    static string AdventCountdown(int day) {
+        int daysUntilChristmas = 25 - day;
+
+        return daysUntilChristmas switch {
+            <= 0 => "🎄 Joyeux Noël !",
+            1 => "🎄 J-1 : joyeux réveillon !",
+            _ => $"🎄 J-{daysUntilChristmas} avant Noël !"
+        };
     }
 }
