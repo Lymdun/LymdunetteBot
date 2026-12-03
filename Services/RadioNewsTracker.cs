@@ -19,12 +19,15 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
     static readonly TimeSpan regexTimeout = TimeSpan.FromSeconds(1);
     const RegexOptions REGEX_OPTIONS = RegexOptions.Singleline | RegexOptions.CultureInvariant;
 
+    const long MAX_UNIX_SECONDS = 253402300799; // 9999-12-31
+
     static readonly Regex articleRegex = new(@"<article\b[^>]*>(.*?)</article>", REGEX_OPTIONS, regexTimeout);
     static readonly Regex newsLinkRegex = new(@"<a\b[^>]*\bhref=""/news/(\d+)""", REGEX_OPTIONS, regexTimeout);
-    static readonly Regex titleRegex = new(@"<span\b[^>]*\bclass=""news-title\b[^""]*""[^>]*>(.*?)</span>", REGEX_OPTIONS, regexTimeout);
-    static readonly Regex authorRegex = new(@"<span\b[^>]*\bclass=""page-home-news-author\b[^""]*""[^>]*>([^<]*)", REGEX_OPTIONS, regexTimeout);
+    static readonly Regex titleRegex = new(@"<span\b[^>]*\bclass=""(?:[^""]*\s)?news-title(?:\s[^""]*)?""[^>]*>(.*?)</span>", REGEX_OPTIONS, regexTimeout);
+    static readonly Regex authorRegex = new(@"<span\b[^>]*\bclass=""(?:[^""]*\s)?page-home-news-author(?:\s[^""]*)?""[^>]*>([^<]*)", REGEX_OPTIONS, regexTimeout);
     static readonly Regex dateRegex = new(@"<time\b[^>]*\bdatetime=""(\d+)""", REGEX_OPTIONS, regexTimeout);
-    static readonly Regex messageBodyRegex = new(@"<div\b[^>]*\bclass=""message-body\b[^""]*""[^>]*>", REGEX_OPTIONS, regexTimeout);
+    static readonly Regex messageBodyRegex = new(@"<div\b[^>]*\bclass=""(?:[^""]*\s)?message-body(?:\s[^""]*)?""[^>]*>", REGEX_OPTIONS, regexTimeout);
+    static readonly Regex divTagRegex = new(@"<(/?)div\b[^>]*>", REGEX_OPTIONS, regexTimeout);
     // "x days ago" shown above the text of a post's page
     static readonly Regex postAgeRegex = new(@"^\s*<strong>\s*<time\b[^>]*\bhas-timeago\b[^>]*>.*?</time>\s*</strong>", REGEX_OPTIONS, regexTimeout);
 
@@ -44,6 +47,7 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
         if (_state == null) {
             // The first successful poll establishes a baseline without posting old news.
             _state = new RadioNewsState {
+                MinBaselineId = news.Min(summary => summary.Id),
                 SeenIds = news.Select(summary => summary.Id).ToHashSet()
             };
             _stateNeedsSave = true;
@@ -51,7 +55,13 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
             return;
         }
 
-        foreach (RadioNewsSummary summary in news.Where(summary => !_state.SeenIds.Contains(summary.Id)).OrderBy(summary => summary.Id)) {
+        // The news page only lists the latest posts: when one of them is deleted, an older post that was never
+        // seen comes back into the list. Posts older than the baseline are therefore never announced.
+        IEnumerable<RadioNewsSummary> newNews = news
+            .Where(summary => summary.Id >= _state.MinBaselineId && !_state.SeenIds.Contains(summary.Id))
+            .OrderBy(summary => summary.Id);
+
+        foreach (RadioNewsSummary summary in newNews) {
             RadioNewsPost post = await FetchPostAsync(summary, cancellationToken);
             await notify(post, cancellationToken);
 
@@ -82,6 +92,7 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
                 PlainText(titleMatch.Groups[1].Value),
                 authorMatch.Success ? PlainText(authorMatch.Groups[1].Value) : null,
                 dateMatch.Success && long.TryParse(dateMatch.Groups[1].Value, out long unixSeconds)
+                                  && unixSeconds > 0 && unixSeconds <= MAX_UNIX_SECONDS
                     ? DateTimeOffset.FromUnixTimeSeconds(unixSeconds)
                     : null,
                 ExtractMessageBody(article) ?? string.Empty));
@@ -135,9 +146,17 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
             return null;
         }
 
+        // Find the matching closing tag, skipping the divs nested in the body
         int bodyStart = bodyMatch.Index + bodyMatch.Length;
-        int bodyEnd = article.LastIndexOf("</div>", StringComparison.Ordinal);
-        return bodyEnd >= bodyStart ? article[bodyStart..bodyEnd] : null;
+        int depth = 1;
+        for (Match tagMatch = divTagRegex.Match(article, bodyStart); tagMatch.Success; tagMatch = tagMatch.NextMatch()) {
+            depth += tagMatch.Groups[1].Value == "/" ? -1 : 1;
+            if (depth == 0) {
+                return article[bodyStart..tagMatch.Index];
+            }
+        }
+
+        return null;
     }
 
     static string PlainText(string html) {
@@ -149,7 +168,7 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
         try {
             await using var stream = File.OpenRead(_statePath);
             var state = await JsonSerializer.DeserializeAsync<RadioNewsState>(stream, cancellationToken: cancellationToken);
-            if (state == null || state.Version != 1 || state.SeenIds == null) {
+            if (state == null || state.Version != 1 || state.MinBaselineId <= 0 || state.SeenIds == null) {
                 throw new InvalidDataException($"Invalid r/a/dio news notification state: {_statePath}");
             }
 
@@ -184,6 +203,10 @@ internal sealed class RadioNewsTracker(HttpClient httpClient, string statePath) 
     sealed class RadioNewsState {
         [JsonRequired]
         public int Version { get; init; } = 1;
+
+        // Oldest post listed on the first poll
+        [JsonRequired]
+        public int MinBaselineId { get; init; }
 
         [JsonRequired]
         public HashSet<int> SeenIds { get; init; } = [];

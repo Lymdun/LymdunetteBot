@@ -1,5 +1,6 @@
 using Disqord;
 using Disqord.Bot.Hosting;
+using Disqord.Http;
 using Disqord.Rest;
 using Microsoft.Extensions.Logging;
 
@@ -16,8 +17,11 @@ public class RadioNewsNotificationService : DiscordBotService {
     const string LOGO_URL = $"{RadioNewsTracker.BASE_URL}/assets/images/logo_image_small.png";
     // Under Discord's limit of 4096 characters per embed description
     const int MAX_DESCRIPTION_LENGTH = 4000;
+    // Keeps the title, description, author and footer under Discord's limit of 6000 characters per message
+    const int MAX_FOOTER_LENGTH = 256;
     // Discord shows at most four images in one embed
     const int MAX_GALLERY_IMAGES = 4;
+    const string CODE_FENCE = "```";
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken) {
         try {
@@ -51,11 +55,36 @@ public class RadioNewsNotificationService : DiscordBotService {
                 post.Id, post.Url);
         }
 
-        foreach (LocalMessage message in CreateMessages(post)) {
-            await Bot.SendMessageAsync(CHANNEL_ID, message, cancellationToken: cancellationToken);
+        List<LocalMessage> messages = CreateMessages(post);
+
+        // Until the first message is sent, a failure leaves the news unseen, to be sent again at the next poll.
+        try {
+            await Bot.SendMessageAsync(CHANNEL_ID, messages[0], cancellationToken: cancellationToken);
+        } catch (RestApiException ex) when (ex.StatusCode == HttpResponseStatusCode.BadRequest) {
+            // Discord would reject the news again at every poll, blocking the next ones: link to it instead.
+            Logger.LogError(ex, "Discord rejected r/a/dio news {NewsId}, posting a link to it instead", post.Id);
+            await Bot.SendMessageAsync(CHANNEL_ID, CreateLinkMessage(post), cancellationToken: cancellationToken);
+            return;
+        }
+
+        // Once the news has started to be posted, it is not sent again, which would repeat its first messages.
+        for (int index = 1; index < messages.Count; index++) {
+            try {
+                await Bot.SendMessageAsync(CHANNEL_ID, messages[index], cancellationToken: cancellationToken);
+            } catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested) {
+                Logger.LogError(ex, "Failed to send part {Part}/{PartCount} of r/a/dio news {NewsId}; skipping the rest of it",
+                    index + 1, messages.Count, post.Id);
+                return;
+            }
         }
 
         Logger.LogInformation("Sent r/a/dio news {NewsId}: {Title}", post.Id, post.Title);
+    }
+
+    static LocalMessage CreateLinkMessage(RadioNewsPost post) {
+        return new LocalMessage()
+            .WithContent($"📻 Nouvelle news sur **r/a/dio** : {post.Url.AbsoluteUri}")
+            .WithAllowedMentions(LocalAllowedMentions.None);
     }
 
     /// <summary>
@@ -73,11 +102,12 @@ public class RadioNewsNotificationService : DiscordBotService {
 
         List<string> extraImages = content.Images.Skip(MAX_GALLERY_IMAGES).ToList();
         if (extraImages.Count > 0) {
-            textParts.Add(string.Join(" · ", extraImages.Select((url, index) => $"[Image {MAX_GALLERY_IMAGES + index + 1}]({url})")));
+            textParts.Add(string.Join(" · ", extraImages.Select((url, index) =>
+                RadioNewsFormatter.MarkdownLink($"Image {MAX_GALLERY_IMAGES + index + 1}", url))));
         }
 
         if (post.IsSummary) {
-            textParts.Add($"[Lire la suite sur r/a/dio]({newsUrl})");
+            textParts.Add(RadioNewsFormatter.MarkdownLink("Lire la suite sur r/a/dio", newsUrl));
         }
 
         List<string> descriptions = SplitText(string.Join("\n\n", textParts), MAX_DESCRIPTION_LENGTH);
@@ -100,14 +130,17 @@ public class RadioNewsNotificationService : DiscordBotService {
             var embeds = new List<LocalEmbed> { embed };
 
             if (isFirst) {
+                // Without a title, Discord would not show the link to the news
+                string title = string.IsNullOrWhiteSpace(post.Title) ? $"News #{post.Id}" : post.Title;
+
                 embed.WithAuthor("r/a/dio", LOGO_URL, $"{RadioNewsTracker.BASE_URL}/news")
-                    .WithTitle(Truncate(post.Title, Discord.Limits.Message.Embed.MaxTitleLength))
+                    .WithTitle(Truncate(title, Discord.Limits.Message.Embed.MaxTitleLength))
                     .WithUrl(newsUrl);
             }
 
             if (isLast) {
                 if (!string.IsNullOrWhiteSpace(post.Author)) {
-                    embed.WithFooter(Truncate($"Publiée par {post.Author}", Discord.Limits.Message.Embed.Footer.MaxTextLength));
+                    embed.WithFooter(Truncate($"Publiée par {post.Author}", MAX_FOOTER_LENGTH));
                 }
 
                 if (post.PublishedAt.HasValue) {
@@ -138,38 +171,56 @@ public class RadioNewsNotificationService : DiscordBotService {
     /// <summary>
     /// Splits the text into parts of at most <paramref name="maxLength"/> characters,
     /// preferably between paragraphs, then between lines, then between words.
+    /// A code block cut in two is closed at the end of a part and opened again at the start of the next one.
     /// </summary>
     static List<string> SplitText(string text, int maxLength) {
+        const string REOPENED_CODE_BLOCK = CODE_FENCE + "\n";
+
         var parts = new List<string>();
         text = text.Trim();
 
+        // Leave room to close a code block
+        int partLength = maxLength - ("\n" + CODE_FENCE).Length;
+
         while (text.Length > maxLength) {
-            int cut = FindCut(text, "\n\n", maxLength);
-            if (cut <= 0) {
-                cut = FindCut(text, "\n", maxLength);
+            // Cut after a reopened code block's fence, so that every part moves the text forward
+            int minCut = REOPENED_CODE_BLOCK.Length;
+            (int cut, int separatorLength) = FindCut(text, "\n\n", partLength, minCut)
+                ?? FindCut(text, "\n", partLength, minCut)
+                ?? FindCut(text, " ", partLength, minCut)
+                ?? (char.IsHighSurrogate(text[partLength - 1]) ? partLength - 1 : partLength, 0);
+
+            string part = text[..cut].TrimEnd();
+            text = text[(cut + separatorLength)..];
+
+            if (CountOccurrences(part, CODE_FENCE) % 2 == 1) {
+                part += "\n" + CODE_FENCE;
+                text = REOPENED_CODE_BLOCK + text;
             }
 
-            if (cut <= 0) {
-                cut = FindCut(text, " ", maxLength);
-            }
-
-            if (cut <= 0) {
-                cut = char.IsHighSurrogate(text[maxLength - 1]) ? maxLength - 1 : maxLength;
-            }
-
-            parts.Add(text[..cut].TrimEnd());
-            text = text[cut..].TrimStart();
+            parts.Add(part);
         }
 
-        if (text.Length > 0) {
+        if (text.Trim().Length > 0) {
             parts.Add(text);
         }
 
         return parts;
     }
 
-    static int FindCut(string text, string separator, int maxLength) {
-        return text.LastIndexOf(separator, maxLength - separator.Length, StringComparison.Ordinal);
+    static (int Cut, int SeparatorLength)? FindCut(string text, string separator, int maxLength, int minCut) {
+        int cut = text.LastIndexOf(separator, maxLength - separator.Length, StringComparison.Ordinal);
+        return cut > minCut ? (cut, separator.Length) : null;
+    }
+
+    static int CountOccurrences(string text, string value) {
+        int count = 0;
+        for (int index = text.IndexOf(value, StringComparison.Ordinal); index >= 0;
+             index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal)) {
+            count++;
+        }
+
+        return count;
     }
 
     static string Truncate(string value, int maxLength) {

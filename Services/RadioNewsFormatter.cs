@@ -19,7 +19,14 @@ internal static class RadioNewsFormatter {
         @"([^\s""'=/<>]+)(?:\s*=\s*(?:""([^""]*)""|'([^']*)'|([^\s""'>]+)))?",
         RegexOptions.CultureInvariant, regexTimeout);
 
+    // A tag ending with "/", except when the "/" ends an unquoted attribute value (e.g. <a href=https://r-a-d.io/>)
+    static readonly Regex selfClosingRegex = new(@"(?:^|[\s""'])/$", RegexOptions.CultureInvariant, regexTimeout);
+
     static readonly Regex urlRegex = new(@"https?://[^\s<>]+", RegexOptions.CultureInvariant, regexTimeout);
+
+    // Starts the lines of a block rendered inside an inline element, which must be left as they are when the
+    // surrounding paragraph is finished. A private use character, removed from the news text beforehand.
+    const char FINISHED_LINE_MARKER = '';
 
     static readonly HashSet<string> voidElements = [
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"
@@ -36,7 +43,7 @@ internal static class RadioNewsFormatter {
     ];
 
     internal static RadioNewsContent Convert(string html, Uri baseUri) {
-        ElementNode root = Parse(html);
+        ElementNode root = Parse(html.Replace("\r\n", "\n").Replace('\r', '\n'));
         var context = new RenderContext(baseUri);
 
         string markdown = string.Join("\n\n", RenderBlocks(root.Children, context));
@@ -57,7 +64,7 @@ internal static class RadioNewsFormatter {
 
         foreach (Match match in tagRegex.Matches(html)) {
             if (match.Index > position) {
-                openElements[^1].Children.Add(new TextNode(WebUtility.HtmlDecode(html[position..match.Index])));
+                openElements[^1].Children.Add(new TextNode(DecodeText(html[position..match.Index])));
             }
 
             position = match.Index + match.Length;
@@ -78,7 +85,7 @@ internal static class RadioNewsFormatter {
             }
 
             string attributes = match.Groups[3].Value;
-            bool selfClosing = attributes.EndsWith('/');
+            bool selfClosing = selfClosingRegex.IsMatch(attributes);
 
             var element = new ElementNode(name, ParseAttributes(attributes));
             openElements[^1].Children.Add(element);
@@ -89,10 +96,14 @@ internal static class RadioNewsFormatter {
         }
 
         if (position < html.Length) {
-            openElements[^1].Children.Add(new TextNode(WebUtility.HtmlDecode(html[position..])));
+            openElements[^1].Children.Add(new TextNode(DecodeText(html[position..])));
         }
 
         return root;
+    }
+
+    static string DecodeText(string html) {
+        return WebUtility.HtmlDecode(html).Replace(FINISHED_LINE_MARKER.ToString(), string.Empty);
     }
 
     static Dictionary<string, string> ParseAttributes(string attributes) {
@@ -188,10 +199,13 @@ internal static class RadioNewsFormatter {
 
         var items = new List<string>();
         foreach (ElementNode item in list.Children.OfType<ElementNode>().Where(child => child.Name == "li")) {
-            string marker = ordered ? $"{number++}. " : "- ";
+            string marker = ordered ? $"{number}. " : "- ";
             string rendered = RenderListItem(marker, item, context);
+
+            // Empty items (e.g. an image only) are left out without leaving a gap in the numbering
             if (rendered.Length > 0) {
                 items.Add(rendered);
+                number++;
             }
         }
 
@@ -214,11 +228,18 @@ internal static class RadioNewsFormatter {
     /// Cleans up the whitespace of a paragraph and escapes what Discord would read as a block marker at a line start.
     /// </summary>
     static string FinishParagraph(string text) {
-        IEnumerable<string> lines = text.Split('\n')
-            .Select(line => Regex.Replace(line, " {2,}", " ", RegexOptions.None, regexTimeout).Trim(' '))
-            .Select(EscapeLineStart);
+        return string.Join("\n", text.Split('\n').Select(FinishLine)).Trim('\n');
+    }
 
-        return string.Join("\n", lines).Trim('\n');
+    static string FinishLine(string line) {
+        int markerIndex = line.IndexOf(FINISHED_LINE_MARKER);
+        if (markerIndex >= 0) {
+            // Line of a block rendered inside an inline element: already finished
+            return line[..markerIndex].Trim(' ') + line[(markerIndex + 1)..].Replace(FINISHED_LINE_MARKER.ToString(), string.Empty);
+        }
+
+        line = Regex.Replace(line, " {2,}", " ", RegexOptions.None, regexTimeout).Trim(' ');
+        return EscapeLineStart(line);
     }
 
     static string EscapeLineStart(string line) {
@@ -284,8 +305,14 @@ internal static class RadioNewsFormatter {
                 return RenderTime(element, context);
             default:
                 if (blockElements.Contains(element.Name)) {
-                    // Block inside an inline element (e.g. a paragraph in a link): keep it on its own line
-                    return "\n" + string.Join("\n", RenderBlocks(element.Children, context)) + "\n";
+                    // Block inside an inline element (e.g. a list in a link): render it as a block, on its own lines
+                    string block = RenderBlock(element, context);
+                    if (block.Length == 0) {
+                        return string.Empty;
+                    }
+
+                    IEnumerable<string> lines = block.Split('\n').Select(line => FINISHED_LINE_MARKER + line);
+                    return "\n" + string.Join("\n", lines) + "\n";
                 }
 
                 return RenderInlineChildren(element, context);
@@ -296,6 +323,13 @@ internal static class RadioNewsFormatter {
     /// Wraps the content in a markdown marker, leaving the surrounding spaces outside so that Discord still applies it.
     /// </summary>
     static string Wrap(string marker, string content) {
+        return KeepOuterWhitespace(content, trimmed => marker + trimmed + marker);
+    }
+
+    /// <summary>
+    /// Renders the trimmed content, then puts its leading and trailing whitespace back around it.
+    /// </summary>
+    static string KeepOuterWhitespace(string content, Func<string, string> render) {
         string trimmed = content.Trim();
         if (trimmed.Length == 0) {
             return content;
@@ -303,7 +337,7 @@ internal static class RadioNewsFormatter {
 
         string leading = content[..(content.Length - content.TrimStart().Length)];
         string trailing = content[content.TrimEnd().Length..];
-        return leading + marker + trimmed + marker + trailing;
+        return leading + render(trimmed) + trailing;
     }
 
     static string RenderCode(string code) {
@@ -317,23 +351,25 @@ internal static class RadioNewsFormatter {
 
     static string RenderLink(ElementNode element, RenderContext context) {
         string content = RenderInlineChildren(element, context);
-        string label = content.Trim().Replace('\n', ' ');
-
-        // A link around an image only: the image is already collected
-        if (label.Length == 0) {
-            return content;
-        }
-
         string? url = ResolveUrl(element.GetAttribute("href"), context.BaseUri);
+
+        // A link around an image only (already collected) is left out by KeepOuterWhitespace
         if (url == null) {
             return content;
         }
 
-        // Discord already turns bare URLs into links
-        if (label == url || label == element.GetAttribute("href")) {
-            return url;
-        }
+        return KeepOuterWhitespace(content, label => {
+            label = label.Replace('\n', ' ');
 
+            // Discord already turns bare URLs into links
+            return label == url || label == element.GetAttribute("href") ? url : MarkdownLink(label, url);
+        });
+    }
+
+    /// <summary>
+    /// Creates a masked link, escaping the URL characters that would end it early.
+    /// </summary>
+    internal static string MarkdownLink(string label, string url) {
         string escapedUrl = url.Replace(" ", "%20").Replace("(", "%28").Replace(")", "%29");
         return $"[{label}]({escapedUrl})";
     }
