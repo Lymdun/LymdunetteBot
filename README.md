@@ -24,7 +24,7 @@ From December 1 to December 25, the advent calendar posts one Christmas meme per
 
 ## Automatic deployment
 
-GitHub Actions publishes the .NET 8 Linux release and builds its Docker image only
+GitHub Actions publishes the .NET 10 Linux release and builds its Docker image only
 on pushes to `main` or `master`. The runner
 streams `docker save | gzip` over SSH, the VPS imports it with `docker load`, and
 Compose recreates only `lymdunette-bot`. The VPS does not compile or build images.
