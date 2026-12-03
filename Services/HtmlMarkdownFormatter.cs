@@ -5,10 +5,11 @@ using System.Text.RegularExpressions;
 namespace LymdunetteBot.Services;
 
 /// <summary>
-/// Converts the HTML of an r/a/dio news post, which the site renders from markdown, into Discord markdown.
+/// Converts HTML into Discord markdown: the HTML of r/a/dio news posts, which the site renders from markdown,
+/// and of Steam announcements, converted from their BBCode.
 /// Images are taken out of the text and returned apart, to be shown as embed images.
 /// </summary>
-internal static class RadioNewsFormatter {
+internal static class HtmlMarkdownFormatter {
     static readonly TimeSpan regexTimeout = TimeSpan.FromSeconds(1);
 
     static readonly Regex tagRegex = new(
@@ -25,7 +26,7 @@ internal static class RadioNewsFormatter {
     static readonly Regex urlRegex = new(@"https?://[^\s<>]+", RegexOptions.CultureInvariant, regexTimeout);
 
     // Starts the lines of a block rendered inside an inline element, which must be left as they are when the
-    // surrounding paragraph is finished. A private use character, removed from the news text beforehand.
+    // surrounding paragraph is finished. A private use character, removed from the text beforehand.
     const char FINISHED_LINE_MARKER = '';
 
     static readonly HashSet<string> voidElements = [
@@ -42,14 +43,14 @@ internal static class RadioNewsFormatter {
         "button", "form", "iframe", "noscript", "object", "script", "select", "style", "svg", "template", "textarea"
     ];
 
-    internal static RadioNewsContent Convert(string html, Uri baseUri) {
+    internal static MarkdownContent Convert(string html, Uri baseUri) {
         ElementNode root = Parse(html.Replace("\r\n", "\n").Replace('\r', '\n'));
         var context = new RenderContext(baseUri);
 
         string markdown = string.Join("\n\n", RenderBlocks(root.Children, context));
         markdown = Regex.Replace(markdown, @"\n{3,}", "\n\n", RegexOptions.None, regexTimeout).Trim();
 
-        return new RadioNewsContent(markdown, context.Images);
+        return new MarkdownContent(markdown, context.Images);
     }
 
     #region Parsing
@@ -375,7 +376,7 @@ internal static class RadioNewsFormatter {
     }
 
     /// <summary>
-    /// Turns the news times (e.g. a stream schedule) into Discord timestamps, which every reader sees in their own time zone.
+    /// Turns the times (e.g. a stream schedule) into Discord timestamps, which every reader sees in their own time zone.
     /// The site shows "start - end" when the time has a duration.
     /// </summary>
     static string RenderTime(ElementNode element, RenderContext context) {
@@ -491,6 +492,6 @@ internal static class RadioNewsFormatter {
     #endregion
 }
 
-/// <param name="Markdown">The news text, as Discord markdown.</param>
-/// <param name="Images">The absolute URLs of the news images, in order of appearance.</param>
-internal sealed record RadioNewsContent(string Markdown, IReadOnlyList<string> Images);
+/// <param name="Markdown">The text, as Discord markdown.</param>
+/// <param name="Images">The absolute URLs of the images, in order of appearance.</param>
+internal sealed record MarkdownContent(string Markdown, IReadOnlyList<string> Images);
