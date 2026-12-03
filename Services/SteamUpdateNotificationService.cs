@@ -1,4 +1,3 @@
-using System.Net;
 using System.Text.RegularExpressions;
 using Disqord;
 using Disqord.Bot.Hosting;
@@ -53,16 +52,17 @@ public class SteamUpdateNotificationService(IConfiguration configuration) : Disc
         Logger.LogInformation("Sent Steam announcement {NewsId}: {Title}", item.Gid, item.Title);
     }
 
-    static LocalMessage CreateMessage(SteamNewsItem item) {
+    internal static LocalMessage CreateMessage(SteamNewsItem item) {
+        string title = Regex.Replace(item.Title, @"\s+", " ", RegexOptions.None, TimeSpan.FromSeconds(1)).Trim();
         var embed = new LocalEmbed()
-            .WithTitle(PlainText(item.Title, 256))
+            .WithTitle(Truncate(title, Discord.Limits.Message.Embed.MaxTitleLength))
             .WithUrl(item.Url)
             .WithColor(Color.Orange)
             .WithTimestamp(DateTimeOffset.FromUnixTimeSeconds(item.Date));
 
-        string summary = PlainText(item.Contents, 1500);
-        if (!string.IsNullOrWhiteSpace(summary))
-            embed.WithDescription(summary);
+        string description = FitDescription(SteamNewsFormatter.Convert(item.Contents, new Uri(item.Url)), item.Url);
+        if (description.Length > 0)
+            embed.WithDescription(description);
 
         return new LocalMessage()
             .WithContent("🎮 Nouvelle mise à jour de **Fateful Bullet** sur Steam !")
@@ -70,13 +70,32 @@ public class SteamUpdateNotificationService(IConfiguration configuration) : Disc
             .WithAllowedMentions(LocalAllowedMentions.None);
     }
 
-    static string PlainText(string? text, int maxLength) {
-        string value = Regex.Replace(text ?? string.Empty,
-            @"<[^>]*>|\[(?:/?(?:b|i|u|strike|h[1-6]|p|list|olist|url|img|previewyoutube|table|tr|td|th|code|quote|spoiler)(?:=[^\]]*)?|\*)\]", " ",
-            RegexOptions.None, TimeSpan.FromSeconds(1));
-        value = Regex.Replace(WebUtility.HtmlDecode(value), @"\s+", " ",
-            RegexOptions.None, TimeSpan.FromSeconds(1)).Trim();
+    /// <summary>
+    /// Cuts patch notes too long for one embed between two lines, keeping the markdown whole,
+    /// and ends them with a link to the announcement.
+    /// </summary>
+    static string FitDescription(string markdown, string url) {
+        const string CODE_FENCE = "```";
 
+        if (markdown.Length <= Discord.Limits.Message.Embed.MaxDescriptionLength)
+            return markdown;
+
+        string readMore = "\n\n" + HtmlMarkdownFormatter.MarkdownLink("Lire la suite sur Steam", url);
+        // Leave room to close a code block cut in two
+        int maxLength = Discord.Limits.Message.Embed.MaxDescriptionLength - readMore.Length - ("\n" + CODE_FENCE).Length;
+
+        int cut = markdown.LastIndexOf('\n', maxLength);
+        if (cut <= 0)
+            cut = char.IsHighSurrogate(markdown[maxLength - 1]) ? maxLength - 1 : maxLength;
+
+        string text = markdown[..cut].TrimEnd();
+        if (text.Split(CODE_FENCE).Length % 2 == 0)
+            text += "\n" + CODE_FENCE;
+
+        return text + readMore;
+    }
+
+    static string Truncate(string value, int maxLength) {
         if (value.Length <= maxLength)
             return value;
 

@@ -92,7 +92,7 @@ public class RadioNewsNotificationService : DiscordBotService {
     /// The title is on the first embed; the images and the author are on the last one, after the text.
     /// </summary>
     internal static List<LocalMessage> CreateMessages(RadioNewsPost post) {
-        RadioNewsContent content = RadioNewsFormatter.Convert(post.Html, post.Url);
+        MarkdownContent content = HtmlMarkdownFormatter.Convert(post.Html, post.Url);
         string newsUrl = post.Url.AbsoluteUri;
 
         var textParts = new List<string>();
@@ -103,11 +103,11 @@ public class RadioNewsNotificationService : DiscordBotService {
         List<string> extraImages = content.Images.Skip(MAX_GALLERY_IMAGES).ToList();
         if (extraImages.Count > 0) {
             textParts.Add(string.Join(" · ", extraImages.Select((url, index) =>
-                RadioNewsFormatter.MarkdownLink($"Image {MAX_GALLERY_IMAGES + index + 1}", url))));
+                HtmlMarkdownFormatter.MarkdownLink($"Image {MAX_GALLERY_IMAGES + index + 1}", url))));
         }
 
         if (post.IsSummary) {
-            textParts.Add(RadioNewsFormatter.MarkdownLink("Lire la suite sur r/a/dio", newsUrl));
+            textParts.Add(HtmlMarkdownFormatter.MarkdownLink("Lire la suite sur r/a/dio", newsUrl));
         }
 
         List<string> descriptions = SplitText(string.Join("\n\n", textParts), MAX_DESCRIPTION_LENGTH);

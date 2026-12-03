@@ -50,7 +50,9 @@ internal sealed class SteamNewsTracker(HttpClient httpClient, string statePath) 
         long? endDate = null;
 
         while (true) {
-            string url = $"{NEWS_URL}?appid={APP_ID}&count={PAGE_SIZE}&maxlength=1000&feeds={ANNOUNCEMENTS_FEED}&l=french&format=json";
+            // maxlength=0 returns the whole BBCode: with a shorter length, Steam returns a blurb whose tags are
+            // removed without spaces, which runs the titles and list items together.
+            string url = $"{NEWS_URL}?appid={APP_ID}&count={PAGE_SIZE}&maxlength=0&feeds={ANNOUNCEMENTS_FEED}&l=french&format=json";
             // Steam can serve stale news despite no-cache headers; vary the URL on each request.
             url += $"&_={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
             if (endDate.HasValue)
