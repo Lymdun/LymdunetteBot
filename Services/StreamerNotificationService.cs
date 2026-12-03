@@ -18,7 +18,8 @@ public class StreamerNotificationService : DiscordBotService {
     // so that connecting to the stream does not announce a thread that was already up.
     RadioThread? _lastThread;
 
-    const ulong CHANNEL_ID = 1368365834166075512;
+    // DJ announcements channel, also used by RadioNewsNotificationService
+    internal const ulong CHANNEL_ID = 1368365834166075512;
 
     const string BASE_URL = "https://r-a-d.io";
     // Force the theme used to render the SSE HTML: holiday and DJ themes take priority over the default one
