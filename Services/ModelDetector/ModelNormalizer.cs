@@ -14,13 +14,6 @@ internal static class ModelNormalizer {
         "-awq", "-gptq", "-gguf", "-exl2", "-mlx", "-tee"
     ];
 
-    static readonly HashSet<string> falActionSegments = new(StringComparer.OrdinalIgnoreCase) {
-        "edit", "text-to-image", "image-to-image", "text-to-video", "image-to-video",
-        "video-to-video", "reference-to-video", "first-last-frame-to-video",
-        "text-to-audio", "audio-to-audio", "text-to-speech", "speech-to-text",
-        "inpainting", "outpainting", "upscale", "multi-image-to-image"
-    };
-
     static readonly Regex nonSlugCharsRegex = new(@"[^a-z0-9.\-]+", RegexOptions.Compiled);
     static readonly Regex multiDashRegex = new(@"-{2,}", RegexOptions.Compiled);
     static readonly Regex dateSeparatorRegex = new(@"^(?<prefix>.+?)-(?<year>20\d{2})-(?<month>\d{2})-(?<day>\d{2})$", RegexOptions.Compiled);
@@ -99,8 +92,7 @@ internal static class ModelNormalizer {
             return mapped;
         }
 
-        // For Vertex / fal-ai hosted endpoints or bare slugs, infer major lab from the slug prefix.
-        if (normalized is "" or "fal-ai" or "fal_ai") {
+        if (string.IsNullOrEmpty(normalized)) {
             return TryInferLabFromSlug(modelSlug);
         }
 
@@ -255,16 +247,6 @@ internal static class ModelNormalizer {
         return value;
     }
 
-    internal static string StripFalActionSegments(string path) {
-        string[] segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        int end = segments.Length;
-        while (end > 1 && falActionSegments.Contains(segments[end - 1])) {
-            end--;
-        }
-
-        return string.Join('/', segments[..end]);
-    }
-
     internal static string BuildCanonicalKey(MajorLab lab, string rawSlug) {
         string slug = CleanDisplaySlug(rawSlug);
         slug = StripQuantSuffixes(slug);
@@ -315,9 +297,7 @@ internal static class ModelNormalizer {
         MajorLab lab,
         string rawId,
         string displaySlug,
-        string sourceKey,
         string sourceName,
-        string? displayName = null,
         string? url = null,
         IReadOnlyList<string>? tags = null) {
         string cleanedDisplay = CleanDisplaySlug(displaySlug);
@@ -335,9 +315,7 @@ internal static class ModelNormalizer {
             rawId,
             cleanedDisplay,
             canonicalKey,
-            sourceKey,
             sourceName,
-            displayName,
             url,
             tags);
     }

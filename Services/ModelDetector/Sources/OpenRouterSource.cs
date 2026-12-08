@@ -8,11 +8,13 @@ internal sealed class OpenRouterSource : IModelSource {
     public string Key => "openrouter";
     public string DisplayName => "OpenRouter";
     public SourceTier Tier => SourceTier.TierA;
+    public SourceAuthority Authority => SourceAuthority.Secondary;
     public TimeSpan PollInterval => TimeSpan.FromMinutes(5);
 
     public async Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken) {
         ConditionalHttpResponse response = await httpClient.GetStringAsync(MODELS_URL, etag, cancellationToken);
         if (response.NotModified) {
@@ -24,7 +26,7 @@ internal sealed class OpenRouterSource : IModelSource {
             throw new InvalidDataException("OpenRouter returned no major-lab models");
         }
 
-        return SourceFetchResult.Snapshot(models, response.ETag);
+        return SourceFetchResult.Complete(models, response.ETag);
     }
 
     internal List<DetectedModel> ParseModels(string json) {
@@ -59,10 +61,6 @@ internal sealed class OpenRouterSource : IModelSource {
                 continue;
             }
 
-            string? name = item.TryGetProperty("name", out JsonElement nameElement) && nameElement.ValueKind == JsonValueKind.String
-                ? nameElement.GetString()?.Trim()
-                : null;
-
             List<string> tags = ExtractTags(item, lab.Value);
             string url = $"https://openrouter.ai/{strippedId}";
 
@@ -70,9 +68,7 @@ internal sealed class OpenRouterSource : IModelSource {
                 lab.Value,
                 strippedId,
                 slug,
-                Key,
                 DisplayName,
-                name,
                 url,
                 tags);
 

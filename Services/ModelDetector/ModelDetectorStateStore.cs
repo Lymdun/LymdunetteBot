@@ -10,14 +10,26 @@ internal sealed class ModelDetectorState {
     public HashSet<string> SeenCanonicalKeys { get; set; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, SourceMonitorState> Sources { get; set; } = new(StringComparer.Ordinal);
+
+    public Dictionary<string, PendingCorroboration> PendingCorroborations { get; set; } = new(StringComparer.Ordinal);
 }
 
 internal sealed class SourceMonitorState {
     public bool Initialized { get; set; }
     public string? ETag { get; set; }
     public DateTimeOffset? LastCheckedUtc { get; set; }
-    public DateTimeOffset? LastSuccessUtc { get; set; }
     public HashSet<string> SeenRawIds { get; set; } = new(StringComparer.Ordinal);
+}
+
+internal sealed class PendingCorroboration {
+    public MajorLab Lab { get; set; }
+    public string DisplayId { get; set; } = string.Empty;
+    public string? Url { get; set; }
+    public SourceTier BestTier { get; set; } = SourceTier.TierD;
+    public DateTimeOffset FirstSeenUtc { get; set; }
+    public HashSet<string> SourceKeys { get; set; } = new(StringComparer.Ordinal);
+    public List<string> SourceNames { get; set; } = [];
+    public HashSet<string> Tags { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal sealed class ModelDetectorStateStore(string statePath) {
@@ -55,6 +67,22 @@ internal sealed class ModelDetectorStateStore(string statePath) {
         }
 
         state.Sources = normalizedSources;
+
+        var normalizedPending = new Dictionary<string, PendingCorroboration>(StringComparer.Ordinal);
+        if (state.PendingCorroborations != null) {
+            foreach ((string key, PendingCorroboration entry) in state.PendingCorroborations) {
+                entry.SourceKeys = entry.SourceKeys != null
+                    ? new HashSet<string>(entry.SourceKeys, StringComparer.Ordinal)
+                    : new HashSet<string>(StringComparer.Ordinal);
+                entry.SourceNames ??= [];
+                entry.Tags = entry.Tags != null
+                    ? new HashSet<string>(entry.Tags, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                normalizedPending[key] = entry;
+            }
+        }
+
+        state.PendingCorroborations = normalizedPending;
         return state;
     }
 

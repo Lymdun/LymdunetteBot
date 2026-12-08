@@ -8,11 +8,13 @@ internal sealed class ModelsDevSource : IModelSource {
     public string Key => "models-dev";
     public string DisplayName => "Models.dev";
     public SourceTier Tier => SourceTier.TierD;
+    public SourceAuthority Authority => SourceAuthority.Secondary;
     public TimeSpan PollInterval => TimeSpan.FromMinutes(15);
 
     public async Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken) {
         ConditionalHttpResponse response = await httpClient.GetStringAsync(MODELS_URL, etag, cancellationToken);
         if (response.NotModified) {
@@ -24,7 +26,7 @@ internal sealed class ModelsDevSource : IModelSource {
             throw new InvalidDataException("Models.dev returned no major-lab models");
         }
 
-        return SourceFetchResult.Snapshot(models, response.ETag);
+        return SourceFetchResult.Complete(models, response.ETag);
     }
 
     internal List<DetectedModel> ParseModels(string json) {
@@ -54,20 +56,13 @@ internal sealed class ModelsDevSource : IModelSource {
                 continue;
             }
 
-            string? name = property.Value.TryGetProperty("name", out JsonElement nameElement)
-                && nameElement.ValueKind == JsonValueKind.String
-                ? nameElement.GetString()?.Trim()
-                : null;
-
             List<string> tags = ExtractTags(property.Value);
 
             DetectedModel? model = ModelNormalizer.TryCreate(
                 lab.Value,
                 rawId,
                 slug,
-                Key,
                 DisplayName,
-                name,
                 "https://models.dev/",
                 tags);
 

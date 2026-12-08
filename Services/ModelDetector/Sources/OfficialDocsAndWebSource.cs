@@ -26,6 +26,7 @@ internal sealed class OfficialDocsAndWebSource(
     public string Key => key;
     public string DisplayName => displayName;
     public SourceTier Tier => SourceTier.TierC;
+    public SourceAuthority Authority => SourceAuthority.FirstParty;
     public TimeSpan PollInterval => TimeSpan.FromMinutes(10);
 
     internal static IReadOnlyList<IModelSource> CreateDefaultSources() {
@@ -99,6 +100,7 @@ internal sealed class OfficialDocsAndWebSource(
     public async Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken) {
         ConditionalHttpResponse response = await httpClient.GetStringAsync(url, etag, cancellationToken);
         if (response.NotModified) {
@@ -110,7 +112,7 @@ internal sealed class OfficialDocsAndWebSource(
             throw new InvalidDataException($"{DisplayName} returned no matching model IDs");
         }
 
-        return SourceFetchResult.Snapshot(models, response.ETag);
+        return SourceFetchResult.Complete(models, response.ETag);
     }
 
     internal List<DetectedModel> ParseDocument(string content) {
@@ -131,7 +133,6 @@ internal sealed class OfficialDocsAndWebSource(
                 lab,
                 rawId,
                 rawId,
-                Key,
                 DisplayName,
                 url: linkUrl,
                 tags: [tag]);
@@ -159,7 +160,6 @@ internal sealed class OfficialDocsAndWebSource(
             return false;
         }
 
-        // Model slugs always contain at least one digit (e.g. gemini-4-neon, gemini-nano-banana-3, veo-3.1).
         return lower.Any(char.IsDigit);
     }
 

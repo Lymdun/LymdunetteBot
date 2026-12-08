@@ -1,13 +1,23 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace LymdunetteBot.Services.ModelDetector.Sources;
 
-internal sealed class HuggingFaceOrgSource(string organization, MajorLab lab) : IModelSource {
-    const int PAGE_LIMIT = 25;
+internal sealed class HuggingFaceOrgSource(
+    string organization,
+    MajorLab lab,
+    int maxIncrementalPages = HuggingFaceOrgSource.DEFAULT_MAX_INCREMENTAL_PAGES) : IModelSource {
+    const int PAGE_LIMIT = 50;
+    const int DEFAULT_MAX_INCREMENTAL_PAGES = 10;
+
+    static readonly Regex nextLinkRegex = new(
+        @"<(?<url>https://huggingface\.co/[^>]+)>;\s*rel=""next""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public string Key => $"hf-{organization.ToLowerInvariant()}";
     public string DisplayName => $"Hugging Face ({organization})";
     public SourceTier Tier => SourceTier.TierA;
+    public SourceAuthority Authority => SourceAuthority.FirstParty;
     public TimeSpan PollInterval => TimeSpan.FromMinutes(5);
 
     internal static IReadOnlyList<IModelSource> CreateDefaultSources() {
@@ -28,29 +38,67 @@ internal sealed class HuggingFaceOrgSource(string organization, MajorLab lab) : 
     public async Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken) {
-        string url = $"https://huggingface.co/api/models?author={Uri.EscapeDataString(organization)}&sort=createdAt&direction=-1&limit={PAGE_LIMIT}";
-        ConditionalHttpResponse response = await httpClient.GetStringAsync(url, etag, cancellationToken);
-        if (response.NotModified) {
-            return SourceFetchResult.Unchanged(response.ETag);
+        string firstPageUrl = $"https://huggingface.co/api/models?author={Uri.EscapeDataString(organization)}&sort=createdAt&direction=-1&limit={PAGE_LIMIT}";
+        bool isBaseline = knownRawIds.Count == 0;
+
+        var results = new List<DetectedModel>();
+        var seenCanonical = new HashSet<string>(StringComparer.Ordinal);
+        string? nextUrl = firstPageUrl;
+        string? firstPageETag = null;
+        bool reachedWatermark = isBaseline;
+        int pagesFetched = 0;
+        int maxPages = isBaseline ? 1 : maxIncrementalPages;
+
+        while (!string.IsNullOrWhiteSpace(nextUrl) && pagesFetched < maxPages) {
+            string? requestETag = pagesFetched == 0 ? etag : null;
+            ConditionalHttpResponse response = await httpClient.GetStringAsync(nextUrl, requestETag, cancellationToken);
+
+            if (pagesFetched == 0 && response.NotModified) {
+                return SourceFetchResult.Unchanged(response.ETag);
+            }
+
+            if (pagesFetched == 0) {
+                firstPageETag = response.ETag;
+            }
+
+            pagesFetched++;
+            (List<DetectedModel> pageModels, bool pageHitWatermark) = ParsePage(response.Content ?? string.Empty, knownRawIds);
+            foreach (DetectedModel model in pageModels) {
+                if (seenCanonical.Add(model.CanonicalKey)) {
+                    results.Add(model);
+                }
+            }
+
+            if (pageHitWatermark) {
+                reachedWatermark = true;
+                break;
+            }
+
+            nextUrl = ExtractNextPageUrl(response.LinkHeader);
         }
 
-        List<DetectedModel> models = ParseModels(response.Content ?? string.Empty);
-        if (models.Count == 0) {
+        if (!isBaseline && !reachedWatermark && !string.IsNullOrWhiteSpace(nextUrl)) {
+            return SourceFetchResult.Incomplete(
+                $"Reached {maxPages}-page pagination cap for {organization} without encountering a previously seen repository");
+        }
+
+        if (results.Count == 0) {
             throw new InvalidDataException($"Hugging Face org {organization} returned no models");
         }
 
-        return SourceFetchResult.Snapshot(models, response.ETag);
+        return SourceFetchResult.Complete(results, firstPageETag);
     }
 
-    internal List<DetectedModel> ParseModels(string json) {
+    internal (List<DetectedModel> Models, bool HitWatermark) ParsePage(string json, IReadOnlySet<string> knownRawIds) {
         using JsonDocument doc = JsonDocument.Parse(json);
         if (doc.RootElement.ValueKind != JsonValueKind.Array) {
             throw new InvalidDataException($"Hugging Face org {organization} response is not an array");
         }
 
         var results = new List<DetectedModel>();
-        var seenCanonical = new HashSet<string>(StringComparer.Ordinal);
+        bool hitWatermark = false;
 
         foreach (JsonElement item in doc.RootElement.EnumerateArray()) {
             if (item.TryGetProperty("private", out JsonElement priv) && priv.ValueKind == JsonValueKind.True) {
@@ -66,11 +114,14 @@ internal sealed class HuggingFaceOrgSource(string organization, MajorLab lab) : 
                 continue;
             }
 
+            if (knownRawIds.Contains(rawId)) {
+                hitWatermark = true;
+            }
+
             string slug = rawId.Contains('/')
                 ? rawId[(rawId.IndexOf('/') + 1)..]
                 : rawId;
 
-            // Strip precision/quant suffixes so e.g. GLM-5.3-Flash-BF16 collapses into GLM-5.3-Flash.
             string baseSlug = ModelNormalizer.StripQuantSuffixes(slug);
             var tags = new List<string> { "open-weights" };
             if (item.TryGetProperty("pipeline_tag", out JsonElement pipeline) && pipeline.ValueKind == JsonValueKind.String) {
@@ -84,16 +135,24 @@ internal sealed class HuggingFaceOrgSource(string organization, MajorLab lab) : 
                 lab,
                 rawId,
                 baseSlug,
-                Key,
                 DisplayName,
                 url: $"https://huggingface.co/{rawId}",
                 tags: tags);
 
-            if (model != null && seenCanonical.Add(model.CanonicalKey)) {
+            if (model != null) {
                 results.Add(model);
             }
         }
 
-        return results;
+        return (results, hitWatermark);
+    }
+
+    internal static string? ExtractNextPageUrl(string? linkHeader) {
+        if (string.IsNullOrWhiteSpace(linkHeader)) {
+            return null;
+        }
+
+        Match match = nextLinkRegex.Match(linkHeader);
+        return match.Success ? match.Groups["url"].Value : null;
     }
 }

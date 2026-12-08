@@ -103,8 +103,7 @@ public class ModelDetectorNotificationService(IConfiguration configuration) : Di
     internal static IReadOnlyList<IModelSource> CreateDefaultSources() {
         var list = new List<IModelSource> {
             // Tier A — Structured zero-key JSON APIs (5 min)
-            new OpenRouterSource(),
-            new FalAiSource()
+            new OpenRouterSource()
         };
 
         list.AddRange(HuggingFaceOrgSource.CreateDefaultSources());
@@ -115,7 +114,7 @@ public class ModelDetectorNotificationService(IConfiguration configuration) : Di
         // Tier C — First-party public docs & web assets (10 min, ETag where supported)
         list.AddRange(OfficialDocsAndWebSource.CreateDefaultSources());
 
-        // Tier D — Broad canonical fallback catalogs (15 min, ETag)
+        // Tier D — Broad canonical corroborating catalogs (15 min, ETag)
         list.Add(new ModelsDevSource());
         list.Add(new LiteLlmCatalogSource());
 

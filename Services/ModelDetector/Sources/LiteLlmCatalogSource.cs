@@ -28,11 +28,13 @@ internal sealed class LiteLlmCatalogSource : IModelSource {
     public string Key => "litellm";
     public string DisplayName => "LiteLLM Catalog";
     public SourceTier Tier => SourceTier.TierD;
+    public SourceAuthority Authority => SourceAuthority.Secondary;
     public TimeSpan PollInterval => TimeSpan.FromMinutes(15);
 
     public async Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken) {
         ConditionalHttpResponse response = await httpClient.GetStringAsync(CATALOG_URL, etag, cancellationToken);
         if (response.NotModified) {
@@ -44,7 +46,7 @@ internal sealed class LiteLlmCatalogSource : IModelSource {
             throw new InvalidDataException("LiteLLM catalog returned no first-party models");
         }
 
-        return SourceFetchResult.Snapshot(models, response.ETag);
+        return SourceFetchResult.Complete(models, response.ETag);
     }
 
     internal List<DetectedModel> ParseCatalog(string json) {
@@ -72,7 +74,6 @@ internal sealed class LiteLlmCatalogSource : IModelSource {
             }
 
             string rawKey = property.Name.Trim();
-            // Skip regional/routing prefixes like "us.", "eu.", "global.", "ft:" fine-tunes, or wildcard keys.
             if (rawKey.Contains('*')
                 || rawKey.StartsWith("ft:", StringComparison.OrdinalIgnoreCase)
                 || rawKey.StartsWith("us.", StringComparison.OrdinalIgnoreCase)
@@ -111,7 +112,6 @@ internal sealed class LiteLlmCatalogSource : IModelSource {
                 lab.Value,
                 rawKey,
                 slug,
-                Key,
                 DisplayName,
                 url: DOCS_URL,
                 tags: tags);

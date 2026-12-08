@@ -11,7 +11,8 @@ internal sealed record PendingSourceCommit(
     string SourceKey,
     string? NewETag,
     DateTimeOffset CheckedAtUtc,
-    IReadOnlyList<DetectedModel> AllModels);
+    IReadOnlyList<DetectedModel> AllModels,
+    IReadOnlySet<MajorLab> AlertedLabs);
 
 internal sealed class ModelDetectorCoordinator(
     IReadOnlyList<IModelSource> sources,
@@ -20,70 +21,80 @@ internal sealed class ModelDetectorCoordinator(
     const int MAX_CONCURRENT_FETCHES = 4;
     const int MAX_MODELS_PER_PROVIDER_EMBED = 15;
     const int MAX_NEW_MODELS_PER_SOURCE_SANITY_CAP = 40;
+    const int REQUIRED_SECONDARY_SOURCES = 2;
+    static readonly TimeSpan pendingCorroborationTtl = TimeSpan.FromDays(14);
 
     internal async Task<CycleOutcome> PollDueSourcesAsync(
         ModelDetectorState state,
         DateTimeOffset utcNow,
         CancellationToken cancellationToken) {
+        bool stateChanged = PruneExpiredCorroborations(state, utcNow);
+
         List<IModelSource> dueSources = sources
             .Where(source => IsSourceDue(source, state, utcNow))
             .ToList();
 
         if (dueSources.Count == 0) {
-            return new CycleOutcome(false, [], new Dictionary<string, PendingSourceCommit>(StringComparer.Ordinal));
+            return new CycleOutcome(stateChanged, [], new Dictionary<string, PendingSourceCommit>(StringComparer.Ordinal));
         }
 
         using var semaphore = new SemaphoreSlim(MAX_CONCURRENT_FETCHES);
-        Task<(IModelSource Source, SourceFetchResult? Result, Exception? Error)>[] tasks = dueSources
+        Task<SourcePollOutcome>[] tasks = dueSources
             .Select(source => FetchOneAsync(source, state, semaphore, cancellationToken))
             .ToArray();
 
-        (IModelSource Source, SourceFetchResult? Result, Exception? Error)[] results = await Task.WhenAll(tasks);
+        SourcePollOutcome[] pollOutcomes = await Task.WhenAll(tasks);
 
-        bool stateChanged = false;
-        var newlyDiscoveredByCanonical = new Dictionary<string, CandidateAccumulator>(StringComparer.Ordinal);
-        var pendingCommits = new Dictionary<string, PendingSourceCommit>(StringComparer.Ordinal);
+        // Stage 1: Validate source health, apply baselines, and gather novel models from healthy snapshots.
+        var healthyNovelSources = new List<(IModelSource Source, SourceFetchResult Snapshot, List<DetectedModel> NovelModels)>();
 
-        foreach ((IModelSource source, SourceFetchResult? fetchResult, Exception? error) in results) {
-            SourceMonitorState sourceState = GetOrCreateSourceState(state, source.Key);
+        foreach (SourcePollOutcome poll in pollOutcomes) {
+            SourceMonitorState sourceState = GetOrCreateSourceState(state, poll.Source.Key);
 
-            if (error != null) {
-                logger.LogWarning(error, "Model detector source {SourceKey} ({SourceName}) failed; will retry next cycle",
-                    source.Key,
-                    source.DisplayName);
+            if (poll.Error != null) {
+                logger.LogWarning(
+                    poll.Error,
+                    "Model detector source {SourceKey} ({SourceName}) failed; will retry next cycle",
+                    poll.Source.Key,
+                    poll.Source.DisplayName);
                 sourceState.LastCheckedUtc = utcNow;
                 stateChanged = true;
                 continue;
             }
 
-            if (fetchResult == null || fetchResult.NotModified) {
-                sourceState.LastCheckedUtc = utcNow;
-                sourceState.LastSuccessUtc = utcNow;
-                if (fetchResult?.NewETag != null && sourceState.ETag != fetchResult.NewETag) {
-                    sourceState.ETag = fetchResult.NewETag;
-                }
+            SourceFetchResult fetchResult = poll.Result!;
+            if (fetchResult.Status == SourceFetchStatus.NotModified) {
+                RecordSuccessfulCheck(sourceState, fetchResult.NewETag, utcNow);
+                stateChanged = true;
+                continue;
+            }
 
+            if (fetchResult.Status == SourceFetchStatus.IncompleteSnapshot) {
+                logger.LogError(
+                    "Model detector source {SourceKey} returned an incomplete snapshot ({Reason}); state and ETag were not advanced",
+                    poll.Source.Key,
+                    fetchResult.IncompleteReason ?? "unknown reason");
+                sourceState.LastCheckedUtc = utcNow;
                 stateChanged = true;
                 continue;
             }
 
             if (!sourceState.Initialized) {
-                // Silent baseline on first successful poll for this source.
                 foreach (DetectedModel model in fetchResult.Models) {
                     sourceState.SeenRawIds.Add(model.RawId);
                     state.SeenCanonicalKeys.Add(model.CanonicalKey);
+                    state.PendingCorroborations.Remove(model.CanonicalKey);
                 }
 
                 sourceState.Initialized = true;
-                sourceState.ETag = fetchResult.NewETag;
-                sourceState.LastCheckedUtc = utcNow;
-                sourceState.LastSuccessUtc = utcNow;
+                RecordSuccessfulCheck(sourceState, fetchResult.NewETag, utcNow);
                 stateChanged = true;
 
                 logger.LogInformation(
-                    "Initialized model source {SourceKey} ({Tier}) with {ModelCount} existing models",
-                    source.Key,
-                    source.Tier,
+                    "Initialized model source {SourceKey} ({Tier}, {Authority}) with {ModelCount} existing models",
+                    poll.Source.Key,
+                    poll.Source.Tier,
+                    poll.Source.Authority,
                     fetchResult.Models.Count);
                 continue;
             }
@@ -93,68 +104,98 @@ internal sealed class ModelDetectorCoordinator(
                 .ToList();
 
             if (unseenFromSource.Count == 0) {
-                sourceState.ETag = fetchResult.NewETag;
-                sourceState.LastCheckedUtc = utcNow;
-                sourceState.LastSuccessUtc = utcNow;
+                RecordSuccessfulCheck(sourceState, fetchResult.NewETag, utcNow);
                 stateChanged = true;
                 continue;
             }
 
-            // Guard against a site restructuring its HTML/docs and dumping dozens of already-known or bogus strings.
             List<DetectedModel> novelCanonical = unseenFromSource
                 .Where(model => !state.SeenCanonicalKeys.Contains(model.CanonicalKey))
                 .ToList();
 
             if (novelCanonical.Count > MAX_NEW_MODELS_PER_SOURCE_SANITY_CAP) {
-                logger.LogWarning(
-                    "Source {SourceKey} returned {NovelCount} unseen canonical models in a single poll (exceeds safety cap {Cap}); re-baselining silently to avoid channel flood",
-                    source.Key,
+                // Quarantine suspicious bursts without poisoning global SeenCanonicalKeys or advancing ETag.
+                logger.LogError(
+                    "Quarantined source {SourceKey}: {NovelCount} unseen canonical models exceeded safety cap ({Cap}); state and ETag were not advanced",
+                    poll.Source.Key,
                     novelCanonical.Count,
                     MAX_NEW_MODELS_PER_SOURCE_SANITY_CAP);
-
-                foreach (DetectedModel model in fetchResult.Models) {
-                    sourceState.SeenRawIds.Add(model.RawId);
-                    state.SeenCanonicalKeys.Add(model.CanonicalKey);
-                }
-
-                sourceState.ETag = fetchResult.NewETag;
                 sourceState.LastCheckedUtc = utcNow;
-                sourceState.LastSuccessUtc = utcNow;
                 stateChanged = true;
                 continue;
             }
 
             if (novelCanonical.Count == 0) {
-                // Every unseen raw ID was already spotted via an earlier/faster source; record silently.
                 foreach (DetectedModel model in unseenFromSource) {
                     sourceState.SeenRawIds.Add(model.RawId);
                 }
 
-                sourceState.ETag = fetchResult.NewETag;
-                sourceState.LastCheckedUtc = utcNow;
-                sourceState.LastSuccessUtc = utcNow;
+                RecordSuccessfulCheck(sourceState, fetchResult.NewETag, utcNow);
                 stateChanged = true;
                 continue;
             }
 
-            pendingCommits[source.Key] = new PendingSourceCommit(
-                source.Key,
-                fetchResult.NewETag,
-                utcNow,
-                fetchResult.Models);
+            healthyNovelSources.Add((poll.Source, fetchResult, novelCanonical));
+        }
 
-            foreach (DetectedModel model in novelCanonical) {
-                if (!newlyDiscoveredByCanonical.TryGetValue(model.CanonicalKey, out CandidateAccumulator? acc)) {
-                    acc = new CandidateAccumulator(model, source.Tier);
-                    newlyDiscoveredByCanonical[model.CanonicalKey] = acc;
+        // Stage 2: Aggregate and corroborate candidates across sources (and previously buffered secondary sightings).
+        var candidates = new Dictionary<string, CandidateAccumulator>(StringComparer.Ordinal);
+        foreach ((IModelSource source, _, List<DetectedModel> novelModels) in healthyNovelSources) {
+            foreach (DetectedModel model in novelModels) {
+                if (!candidates.TryGetValue(model.CanonicalKey, out CandidateAccumulator? acc)) {
+                    acc = new CandidateAccumulator(model, source.Key, source.Authority, source.Tier);
+                    if (state.PendingCorroborations.TryGetValue(model.CanonicalKey, out PendingCorroboration? prior)) {
+                        acc.MergePendingCorroboration(prior);
+                    }
+
+                    candidates[model.CanonicalKey] = acc;
                 } else {
-                    acc.Merge(model, source.Tier);
+                    acc.Merge(model, source.Key, source.Authority, source.Tier);
                 }
             }
         }
 
-        List<ProviderAlertBatch> batches = newlyDiscoveredByCanonical.Values
-            .Select(acc => acc.ToAlertItem())
+        var promotedCanonicalKeys = new HashSet<string>(StringComparer.Ordinal);
+        var promotedItems = new List<ModelAlertItem>();
+
+        foreach (CandidateAccumulator acc in candidates.Values) {
+            if (acc.IsCorroborated()) {
+                promotedCanonicalKeys.Add(acc.CanonicalKey);
+                promotedItems.Add(acc.ToAlertItem());
+            } else {
+                // Buffer uncorroborated secondary sighting until a 2nd secondary or 1st-party source confirms it.
+                state.PendingCorroborations[acc.CanonicalKey] = acc.ToPendingCorroboration(utcNow);
+                stateChanged = true;
+            }
+        }
+
+        // Stage 3: Sources with alerted models wait for delivery before advancing ETag; secondary-only buffered sources commit now.
+        var pendingCommits = new Dictionary<string, PendingSourceCommit>(StringComparer.Ordinal);
+        foreach ((IModelSource source, SourceFetchResult snapshot, List<DetectedModel> novelModels) in healthyNovelSources) {
+            HashSet<MajorLab> alertedLabs = novelModels
+                .Where(model => promotedCanonicalKeys.Contains(model.CanonicalKey))
+                .Select(model => model.Lab)
+                .ToHashSet();
+
+            if (alertedLabs.Count == 0) {
+                SourceMonitorState sourceState = GetOrCreateSourceState(state, source.Key);
+                foreach (DetectedModel model in snapshot.Models) {
+                    sourceState.SeenRawIds.Add(model.RawId);
+                }
+
+                RecordSuccessfulCheck(sourceState, snapshot.NewETag, utcNow);
+                stateChanged = true;
+            } else {
+                pendingCommits[source.Key] = new PendingSourceCommit(
+                    source.Key,
+                    snapshot.NewETag,
+                    utcNow,
+                    snapshot.Models,
+                    alertedLabs);
+            }
+        }
+
+        List<ProviderAlertBatch> batches = promotedItems
             .GroupBy(item => item.Lab)
             .OrderBy(group => group.Key)
             .Select(group => {
@@ -167,7 +208,8 @@ internal sealed class ModelDetectorCoordinator(
                     ? ordered.Take(MAX_MODELS_PER_PROVIDER_EMBED).ToArray()
                     : ordered;
 
-                return new ProviderAlertBatch(group.Key, visible, truncated);
+                string[] allKeys = ordered.Select(item => item.CanonicalKey).ToArray();
+                return new ProviderAlertBatch(group.Key, visible, truncated, allKeys);
             })
             .ToList();
 
@@ -178,8 +220,9 @@ internal sealed class ModelDetectorCoordinator(
         ModelDetectorState state,
         ProviderAlertBatch deliveredBatch,
         IReadOnlyDictionary<string, PendingSourceCommit> pendingCommits) {
-        foreach (ModelAlertItem model in deliveredBatch.Models) {
-            state.SeenCanonicalKeys.Add(model.CanonicalKey);
+        foreach (string canonicalKey in deliveredBatch.AllCanonicalKeys) {
+            state.SeenCanonicalKeys.Add(canonicalKey);
+            state.PendingCorroborations.Remove(canonicalKey);
         }
 
         foreach (PendingSourceCommit commit in pendingCommits.Values) {
@@ -187,7 +230,6 @@ internal sealed class ModelDetectorCoordinator(
             foreach (DetectedModel model in commit.AllModels) {
                 if (model.Lab == deliveredBatch.Lab) {
                     sourceState.SeenRawIds.Add(model.RawId);
-                    state.SeenCanonicalKeys.Add(model.CanonicalKey);
                 }
             }
         }
@@ -198,11 +240,7 @@ internal sealed class ModelDetectorCoordinator(
         IReadOnlyDictionary<string, PendingSourceCommit> pendingCommits,
         ISet<MajorLab> deliveredLabs) {
         foreach (PendingSourceCommit commit in pendingCommits.Values) {
-            // Only advance ETag if every newly discovered lab from this source was delivered cleanly.
-            bool allDelivered = commit.AllModels.All(model =>
-                state.SeenCanonicalKeys.Contains(model.CanonicalKey) || deliveredLabs.Contains(model.Lab));
-
-            if (!allDelivered) {
+            if (!commit.AlertedLabs.All(deliveredLabs.Contains)) {
                 continue;
             }
 
@@ -211,32 +249,56 @@ internal sealed class ModelDetectorCoordinator(
                 sourceState.SeenRawIds.Add(model.RawId);
             }
 
-            sourceState.ETag = commit.NewETag;
-            sourceState.LastCheckedUtc = commit.CheckedAtUtc;
-            sourceState.LastSuccessUtc = commit.CheckedAtUtc;
+            RecordSuccessfulCheck(sourceState, commit.NewETag, commit.CheckedAtUtc);
         }
     }
 
-    async Task<(IModelSource Source, SourceFetchResult? Result, Exception? Error)> FetchOneAsync(
+    async Task<SourcePollOutcome> FetchOneAsync(
         IModelSource source,
         ModelDetectorState state,
         SemaphoreSlim semaphore,
         CancellationToken cancellationToken) {
         await semaphore.WaitAsync(cancellationToken);
         try {
-            string? etag = state.Sources.TryGetValue(source.Key, out SourceMonitorState? sourceState) && sourceState.Initialized
-                ? sourceState.ETag
+            SourceMonitorState? sourceState = state.Sources.TryGetValue(source.Key, out SourceMonitorState? existing)
+                ? existing
                 : null;
 
-            SourceFetchResult result = await source.FetchAsync(httpClient, etag, cancellationToken);
-            return (source, result, null);
+            string? etag = sourceState is { Initialized: true } ? sourceState.ETag : null;
+            IReadOnlySet<string> knownRawIds = sourceState is { Initialized: true }
+                ? sourceState.SeenRawIds
+                : emptySet;
+
+            SourceFetchResult result = await source.FetchAsync(httpClient, etag, knownRawIds, cancellationToken);
+            return SourcePollOutcome.Success(source, result);
         } catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
             throw;
         } catch (Exception ex) {
-            return (source, null, ex);
+            return SourcePollOutcome.Failure(source, ex);
         } finally {
             semaphore.Release();
         }
+    }
+
+    static bool PruneExpiredCorroborations(ModelDetectorState state, DateTimeOffset utcNow) {
+        List<string> expired = state.PendingCorroborations
+            .Where(kvp => utcNow - kvp.Value.FirstSeenUtc > pendingCorroborationTtl)
+            .Select(kvp => kvp.Key)
+            .ToList();
+
+        foreach (string key in expired) {
+            state.PendingCorroborations.Remove(key);
+        }
+
+        return expired.Count > 0;
+    }
+
+    static void RecordSuccessfulCheck(SourceMonitorState sourceState, string? newETag, DateTimeOffset utcNow) {
+        if (!string.IsNullOrWhiteSpace(newETag)) {
+            sourceState.ETag = newETag;
+        }
+
+        sourceState.LastCheckedUtc = utcNow;
     }
 
     static bool IsSourceDue(IModelSource source, ModelDetectorState state, DateTimeOffset utcNow) {
@@ -256,36 +318,95 @@ internal sealed class ModelDetectorCoordinator(
         return sourceState;
     }
 
+    static readonly IReadOnlySet<string> emptySet = new HashSet<string>(StringComparer.Ordinal);
+
+    sealed record SourcePollOutcome(IModelSource Source, SourceFetchResult? Result, Exception? Error) {
+        internal static SourcePollOutcome Success(IModelSource source, SourceFetchResult result) =>
+            new(source, result, null);
+
+        internal static SourcePollOutcome Failure(IModelSource source, Exception error) =>
+            new(source, null, error);
+    }
+
     sealed class CandidateAccumulator {
         DetectedModel _best;
+        SourceAuthority _bestAuthority;
         SourceTier _bestTier;
-        readonly List<string> _sources = [];
+        bool _hasFirstParty;
+        DateTimeOffset? _earliestFirstSeenUtc;
+        readonly HashSet<string> _secondarySourceKeys = new(StringComparer.Ordinal);
+        readonly List<string> _sourceNames = [];
         readonly HashSet<string> _tags = new(StringComparer.OrdinalIgnoreCase);
 
-        internal CandidateAccumulator(DetectedModel initial, SourceTier tier) {
+        internal string CanonicalKey => _best.CanonicalKey;
+
+        internal CandidateAccumulator(
+            DetectedModel initial,
+            string sourceKey,
+            SourceAuthority authority,
+            SourceTier tier) {
             _best = initial;
+            _bestAuthority = authority;
             _bestTier = tier;
-            _sources.Add(initial.SourceName);
+            RecordSource(sourceKey, initial.SourceName, authority);
             AddTags(initial.Tags);
         }
 
-        internal void Merge(DetectedModel candidate, SourceTier tier) {
-            if (!_sources.Contains(candidate.SourceName, StringComparer.Ordinal)) {
-                _sources.Add(candidate.SourceName);
-            }
-
+        internal void Merge(
+            DetectedModel candidate,
+            string sourceKey,
+            SourceAuthority authority,
+            SourceTier tier) {
+            RecordSource(sourceKey, candidate.SourceName, authority);
             AddTags(candidate.Tags);
 
-            // Prefer higher-priority tier (TierA < TierB < TierC < TierD), or an entry with a link/display name.
-            bool betterTier = tier < _bestTier;
-            bool betterMetadata = tier == _bestTier
-                && (string.IsNullOrWhiteSpace(_best.Url) && !string.IsNullOrWhiteSpace(candidate.Url)
-                    || string.IsNullOrWhiteSpace(_best.DisplayName) && !string.IsNullOrWhiteSpace(candidate.DisplayName));
+            // Authority beats tier/metadata: official docs & SDKs win the URL over OpenRouter/LiteLLM.
+            bool betterAuthority = authority < _bestAuthority;
+            bool sameAuthorityBetterTier = authority == _bestAuthority && tier < _bestTier;
+            bool sameAuthoritySameTierBetterUrl = authority == _bestAuthority
+                && tier == _bestTier
+                && string.IsNullOrWhiteSpace(_best.Url)
+                && !string.IsNullOrWhiteSpace(candidate.Url);
 
-            if (betterTier || betterMetadata) {
+            if (betterAuthority || sameAuthorityBetterTier || sameAuthoritySameTierBetterUrl) {
                 _best = candidate;
+                _bestAuthority = authority;
                 _bestTier = tier;
             }
+        }
+
+        internal void MergePendingCorroboration(PendingCorroboration prior) {
+            _earliestFirstSeenUtc = prior.FirstSeenUtc;
+            foreach (string key in prior.SourceKeys) {
+                _secondarySourceKeys.Add(key);
+            }
+
+            foreach (string name in prior.SourceNames) {
+                if (!_sourceNames.Contains(name, StringComparer.Ordinal)) {
+                    _sourceNames.Add(name);
+                }
+            }
+
+            foreach (string tag in prior.Tags) {
+                _tags.Add(tag);
+            }
+
+            if (_bestAuthority == SourceAuthority.Secondary
+                && (prior.BestTier < _bestTier || (string.IsNullOrWhiteSpace(_best.Url) && !string.IsNullOrWhiteSpace(prior.Url)))) {
+                _best = _best with {
+                    DisplayId = string.IsNullOrWhiteSpace(prior.DisplayId) ? _best.DisplayId : prior.DisplayId,
+                    Url = prior.Url ?? _best.Url
+                };
+                _bestTier = prior.BestTier;
+            }
+        }
+
+        internal bool IsCorroborated() {
+            // First-party sources and OpenRouter stealth/cloaked models fire immediately;
+            // secondary catalogs require 2 independent secondary sources or 1 first-party source.
+            return _hasFirstParty
+                || _best.Lab == MajorLab.Stealth
+                || _secondarySourceKeys.Count >= REQUIRED_SECONDARY_SOURCES;
         }
 
         internal ModelAlertItem ToAlertItem() {
@@ -293,10 +414,34 @@ internal sealed class ModelDetectorCoordinator(
                 _best.Lab,
                 _best.CanonicalKey,
                 _best.DisplayId,
-                _best.DisplayName,
                 _best.Url,
                 _tags.OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToArray(),
-                _sources.ToArray());
+                _sourceNames.OrderBy(n => n, StringComparer.Ordinal).ToArray());
+        }
+
+        internal PendingCorroboration ToPendingCorroboration(DateTimeOffset utcNow) {
+            return new PendingCorroboration {
+                Lab = _best.Lab,
+                DisplayId = _best.DisplayId,
+                Url = _best.Url,
+                BestTier = _bestTier,
+                FirstSeenUtc = _earliestFirstSeenUtc ?? utcNow,
+                SourceKeys = new HashSet<string>(_secondarySourceKeys, StringComparer.Ordinal),
+                SourceNames = [.. _sourceNames],
+                Tags = new HashSet<string>(_tags, StringComparer.OrdinalIgnoreCase)
+            };
+        }
+
+        void RecordSource(string sourceKey, string sourceName, SourceAuthority authority) {
+            if (authority == SourceAuthority.FirstParty) {
+                _hasFirstParty = true;
+            } else {
+                _secondarySourceKeys.Add(sourceKey);
+            }
+
+            if (!_sourceNames.Contains(sourceName, StringComparer.Ordinal)) {
+                _sourceNames.Add(sourceName);
+            }
         }
 
         void AddTags(IReadOnlyList<string>? tags) {

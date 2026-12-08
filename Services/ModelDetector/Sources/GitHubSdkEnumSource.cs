@@ -25,6 +25,7 @@ internal sealed class GitHubSdkEnumSource(
     public string Key => key;
     public string DisplayName => displayName;
     public SourceTier Tier => SourceTier.TierB;
+    public SourceAuthority Authority => SourceAuthority.FirstParty;
     public TimeSpan PollInterval => TimeSpan.FromMinutes(5);
 
     internal static IReadOnlyList<IModelSource> CreateDefaultSources() {
@@ -67,6 +68,7 @@ internal sealed class GitHubSdkEnumSource(
     public async Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken) {
         ConditionalHttpResponse response = await httpClient.GetStringAsync(rawUrl, etag, cancellationToken);
         if (response.NotModified) {
@@ -78,7 +80,7 @@ internal sealed class GitHubSdkEnumSource(
             throw new InvalidDataException($"{DisplayName} yielded no model IDs");
         }
 
-        return SourceFetchResult.Snapshot(models, response.ETag);
+        return SourceFetchResult.Complete(models, response.ETag);
     }
 
     internal List<DetectedModel> ParseSource(string content) {
@@ -105,7 +107,6 @@ internal sealed class GitHubSdkEnumSource(
                 lab,
                 id,
                 id,
-                Key,
                 DisplayName,
                 url: docsUrl,
                 tags: ["sdk"]);

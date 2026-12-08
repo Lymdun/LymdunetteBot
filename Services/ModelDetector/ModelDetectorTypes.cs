@@ -7,6 +7,17 @@ internal enum SourceTier {
     TierD
 }
 
+internal enum SourceAuthority {
+    FirstParty,
+    Secondary
+}
+
+internal enum SourceFetchStatus {
+    NotModified,
+    CompleteSnapshot,
+    IncompleteSnapshot
+}
+
 internal enum MajorLab {
     Google,
     OpenAI,
@@ -31,29 +42,36 @@ internal sealed record DetectedModel(
     string RawId,
     string DisplayId,
     string CanonicalKey,
-    string SourceKey,
     string SourceName,
-    string? DisplayName = null,
     string? Url = null,
     IReadOnlyList<string>? Tags = null);
 
 internal sealed record SourceFetchResult(
-    bool NotModified,
+    SourceFetchStatus Status,
     IReadOnlyList<DetectedModel> Models,
-    string? NewETag) {
-    internal static SourceFetchResult Unchanged(string? etag) => new(true, [], etag);
-    internal static SourceFetchResult Snapshot(IReadOnlyList<DetectedModel> models, string? etag) => new(false, models, etag);
+    string? NewETag,
+    string? IncompleteReason = null) {
+    internal static SourceFetchResult Unchanged(string? etag) =>
+        new(SourceFetchStatus.NotModified, [], etag);
+
+    internal static SourceFetchResult Complete(IReadOnlyList<DetectedModel> models, string? etag) =>
+        new(SourceFetchStatus.CompleteSnapshot, models, etag);
+
+    internal static SourceFetchResult Incomplete(string reason) =>
+        new(SourceFetchStatus.IncompleteSnapshot, [], null, reason);
 }
 
 internal interface IModelSource {
     string Key { get; }
     string DisplayName { get; }
     SourceTier Tier { get; }
+    SourceAuthority Authority { get; }
     TimeSpan PollInterval { get; }
 
     Task<SourceFetchResult> FetchAsync(
         ConditionalHttpClient httpClient,
         string? etag,
+        IReadOnlySet<string> knownRawIds,
         CancellationToken cancellationToken);
 }
 
@@ -61,7 +79,6 @@ internal sealed record ModelAlertItem(
     MajorLab Lab,
     string CanonicalKey,
     string DisplayId,
-    string? DisplayName,
     string? Url,
     IReadOnlyList<string> Tags,
     IReadOnlyList<string> SourceNames);
@@ -69,4 +86,5 @@ internal sealed record ModelAlertItem(
 internal sealed record ProviderAlertBatch(
     MajorLab Lab,
     IReadOnlyList<ModelAlertItem> Models,
-    int TruncatedCount);
+    int TruncatedCount,
+    IReadOnlyList<string> AllCanonicalKeys);

@@ -6,7 +6,8 @@ namespace LymdunetteBot.Services.ModelDetector;
 internal sealed record ConditionalHttpResponse(
     bool NotModified,
     string? Content,
-    string? ETag);
+    string? ETag,
+    string? LinkHeader = null);
 
 internal sealed class ConditionalHttpClient(HttpClient httpClient) {
     internal async Task<ConditionalHttpResponse> GetStringAsync(
@@ -47,6 +48,9 @@ internal sealed class ConditionalHttpClient(HttpClient httpClient) {
 
         string content = await response.Content.ReadAsStringAsync(cancellationToken);
         string? newTag = response.Headers.ETag?.ToString();
-        return new ConditionalHttpResponse(false, content, newTag);
+        string? linkHeader = response.Headers.TryGetValues("Link", out IEnumerable<string>? links)
+            ? string.Join(", ", links)
+            : null;
+        return new ConditionalHttpResponse(false, content, newTag, linkHeader);
     }
 }
